@@ -50,91 +50,119 @@ The signature is created by encoding the header and payload, then signing them w
 
 ## Implementing JWT Authentication
 
-### Backend Implementation (Node.js/Express)
+### Backend Implementation (Flask)
 
 Let's walk through a basic implementation:
 
 #### 1. User Registration
 
-```javascript
-const bcrypt = require('bcryptjs');
-const jwt = require('jsonwebtoken');
+```python
+from flask import Blueprint, request, jsonify
+from werkzeug.security import generate_password_hash
+from models import User, db
+import jwt
+import datetime
+import os
 
-app.post('/register', async (req, res) => {
-  const { email, password } = req.body;
+auth = Blueprint('auth', __name__)
 
-  // Hash the password
-  const saltRounds = 10;
-  const hashedPassword = await bcrypt.hash(password, saltRounds);
+@auth.route('/register', methods=['POST'])
+def register():
+    data = request.get_json()
+    email = data.get('email')
+    password = data.get('password')
 
-  // Save user to database
-  const user = new User({ email, password: hashedPassword });
-  await user.save();
+    # Check if user already exists
+    existing_user = User.query.filter_by(email=email).first()
+    if existing_user:
+        return jsonify({'message': 'User already exists'}), 400
 
-  // Generate JWT
-  const token = jwt.sign(
-    { userId: user._id, email: user.email },
-    process.env.JWT_SECRET,
-    { expiresIn: '7d' }
-  );
+    # Hash the password
+    hashed_password = generate_password_hash(password)
 
-  res.json({ token });
-});
+    # Create new user
+    new_user = User(email=email, password=hashed_password)
+    db.session.add(new_user)
+    db.session.commit()
+
+    # Generate JWT
+    payload = {
+        'user_id': new_user.id,
+        'exp': datetime.datetime.utcnow() + datetime.timedelta(seconds=int(os.getenv('JWT_EXPIRE', 3600)))
+    }
+    token = jwt.encode(payload, os.getenv('JWT_SECRET'), algorithm='HS256')
+
+    return jsonify({'token': token}), 201
 ```
 
 #### 2. User Login
 
-```javascript
-app.post('/login', async (req, res) => {
-  const { email, password } = req.body;
+```python
+from werkzeug.security import check_password_hash
 
-  const user = await User.findOne({ email });
-  if (!user) {
-    return res.status(401).json({ message: 'Invalid credentials' });
-  }
+@auth.route('/login', methods=['POST'])
+def login():
+    data = request.get_json()
+    email = data.get('email')
+    password = data.get('password')
 
-  const isValidPassword = await bcrypt.compare(password, user.password);
-  if (!isValidPassword) {
-    return res.status(401).json({ message: 'Invalid credentials' });
-  }
+    user = User.query.filter_by(email=email).first()
+    if not user or not check_password_hash(user.password, password):
+        return jsonify({'message': 'Invalid credentials'}), 401
 
-  const token = jwt.sign(
-    { userId: user._id, email: user.email },
-    process.env.JWT_SECRET,
-    { expiresIn: '7d' }
-  );
+    # Generate JWT
+    payload = {
+        'user_id': user.id,
+        'exp': datetime.datetime.utcnow() + datetime.timedelta(seconds=int(os.getenv('JWT_EXPIRE', 3600)))
+    }
+    token = jwt.encode(payload, os.getenv('JWT_SECRET'), algorithm='HS256')
 
-  res.json({ token });
-});
+    return jsonify({'token': token}), 200
 ```
 
-#### 3. Authentication Middleware
+#### 3. Authentication Decorator
 
-```javascript
-const authenticateToken = (req, res, next) => {
-  const authHeader = req.headers['authorization'];
-  const token = authHeader && authHeader.split(' ')[1];
+```python
+from functools import wraps
+from flask import request, jsonify, g
+import jwt
+import os
 
-  if (!token) {
-    return res.status(401).json({ message: 'Access token required' });
-  }
+def token_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        token = None
 
-  jwt.verify(token, process.env.JWT_SECRET, (err, user) => {
-    if (err) {
-      return res.status(403).json({ message: 'Invalid or expired token' });
-    }
-    req.user = user;
-    next();
-  });
-};
+        # Get token from Authorization header
+        auth_header = request.headers.get('Authorization')
+        if auth_header and auth_header.startswith('Bearer '):
+            token = auth_header.replace('Bearer ', '')
+
+        if not token:
+            return jsonify({'message': 'Access token required'}), 401
+
+        try:
+            # Verify token
+            decoded = jwt.decode(token, os.getenv('JWT_SECRET'), algorithms=['HS256'])
+            g.user_id = decoded.get('user_id')
+        except jwt.ExpiredSignatureError:
+            return jsonify({'message': 'Token has expired'}), 401
+        except jwt.InvalidTokenError:
+            return jsonify({'message': 'Invalid or expired token'}), 401
+
+        return f(*args, **kwargs)
+
+    return decorated
 ```
 
 #### 4. Protected Routes
 
-```javascript
-app.get('/protected', authenticateToken, (req, res) => {
-  res.json({ message: 'This is a protected route', user: req.user });
-});
+```python
+@protected.route('/profile', methods=['GET'])
+@token_required
+def get_profile():
+    user = User.query.get(g.user_id)
+    return jsonify({'email': user.email, 'message': 'This is a protected route'}), 200
 ```
 
 ### Frontend Implementation (React)

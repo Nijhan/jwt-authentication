@@ -6,12 +6,12 @@ This project demonstrates a complete implementation of JSON Web Token (JWT) auth
 
 ## Technologies Used
 
-- **Backend**: Node.js with Express.js framework
-- **Database**: MongoDB with Mongoose ODM
+- **Backend**: Flask
+- **Database**: PostgreSQL, SQLite
 - **Authentication**: JSON Web Tokens (JWT)
-- **Password Hashing**: bcryptjs
-- **Validation**: Joi for input validation
-- **Environment Management**: dotenv for configuration
+- **Password Hashing**: werkzeug.security
+- **Validation**: Flask-WTF 
+- **Environment Management**: python-dotenv
 - **Frontend**: React.js (if applicable)
 - **HTTP Client**: Axios for API calls
 
@@ -25,26 +25,29 @@ This project demonstrates a complete implementation of JSON Web Token (JWT) auth
 
 2. **Install dependencies**:
    ```bash
-   npm install
+   pipenv install
    ```
 
 3. **Set up environment variables**:
    Create a `.env` file in the root directory with the following variables:
    ```
-   PORT=5000
-   MONGODB_URI=mongodb://localhost:27017/jwt-auth
+   FLASK_APP=app.py
+   FLASK_ENV=development
+   DATABASE_URI=sqlite:///jwt_auth.db
    JWT_SECRET=your_super_secret_jwt_key_here
-   JWT_EXPIRE=7d
+   JWT_EXPIRE=3600
    ```
 
-4. **Start MongoDB** (if running locally):
+4. **Initialize the database** (if running locally):
    ```bash
-   mongod
+   pipenv run flask db init
+   pipenv run flask db migrate -m "Initial migration"
+   pipenv run flask db upgrade
    ```
 
 5. **Run the application**:
    ```bash
-   npm start
+   pipenv run flask run
    ```
 
 ## Project Structure
@@ -52,19 +55,19 @@ This project demonstrates a complete implementation of JSON Web Token (JWT) auth
 ```
 jwt-authentication/
 ├── models/
-│   └── User.js          # User model with Mongoose schema
+│   └── User.py          # User model with SQLAlchemy
 ├── routes/
-│   ├── auth.js          # Authentication routes (register, login)
-│   └── protected.js     # Protected routes requiring authentication
+│   ├── auth.py          # Authentication routes (register, login)
+│   └── protected.py     # Protected routes requiring authentication
 ├── middleware/
-│   └── auth.js          # JWT authentication middleware
+│   └── auth.py          # JWT authentication decorator
 ├── config/
-│   └── database.js      # Database connection configuration
+│   └── database.py      # Database connection configuration
 ├── utils/
-│   └── jwt.js           # JWT utility functions
-├── app.js               # Main Express application
-├── server.js            # Server startup file
-└── package.json         # Dependencies and scripts
+│   └── jwt.py           # JWT utility functions
+├── app.py               # Main Flask application
+├── requirements.txt     # Python dependencies
+└── .env                 # Environment variables
 ```
 
 ## JWT Authentication Logic
@@ -81,42 +84,43 @@ jwt-authentication/
 5. Generate JWT token
 6. Return token and user data
 
-**Code Logic**:
-```javascript
-const bcrypt = require('bcryptjs');
-const jwt = require('jsonwebtoken');
-const User = require('../models/User');
+from flask import Blueprint, request, jsonify
+from werkzeug.security import generate_password_hash
+from models import User, db
+import jwt
+import datetime
+import os
 
-exports.register = async (req, res) => {
-  const { name, email, password } = req.body;
+auth = Blueprint('auth', __name__)
 
-  // Check if user exists
-  let user = await User.findOne({ email });
-  if (user) {
-    return res.status(400).json({ msg: 'User already exists' });
-  }
+@auth.route('/register', methods=['POST'])
+def register():
+    data = request.get_json()
+    name = data.get('name')
+    email = data.get('email')
+    password = data.get('password')
 
-  // Hash password
-  const salt = await bcrypt.genSalt(10);
-  const hashedPassword = await bcrypt.hash(password, salt);
+    # Check if user already exists
+    existing_user = User.query.filter_by(email=email).first()
+    if existing_user:
+        return jsonify({'msg': 'User already exists'}), 400
 
-  // Create user
-  user = new User({
-    name,
-    email,
-    password: hashedPassword
-  });
+    # Hash password
+    hashed_password = generate_password_hash(password)
 
-  await user.save();
+    # Create new user
+    new_user = User(name=name, email=email, password=hashed_password)
+    db.session.add(new_user)
+    db.session.commit()
 
-  // Generate JWT
-  const payload = { user: { id: user.id } };
-  jwt.sign(payload, process.env.JWT_SECRET, { expiresIn: process.env.JWT_EXPIRE }, (err, token) => {
-    if (err) throw err;
-    res.json({ token });
-  });
-};
-```
+    # Generate JWT
+    payload = {
+        'user_id': new_user.id,
+        'exp': datetime.datetime.utcnow() + datetime.timedelta(seconds=int(os.getenv('JWT_EXPIRE', 3600)))
+    }
+    token = jwt.encode(payload, os.getenv('JWT_SECRET', 'your_jwt_secret'), algorithm='HS256')
+
+    return jsonify({'token': token}), 201
 
 ### 2. User Login
 
@@ -131,35 +135,48 @@ exports.register = async (req, res) => {
 
 ### 3. Token Validation
 
-**Middleware**: `middleware/auth.js`
+**Decorator**: `middleware/auth.py`
 
 **Process**:
 1. Extract token from Authorization header
 2. Verify token using JWT secret
 3. Decode token to get user ID
-4. Attach user to request object
-5. Proceed to next middleware/route
+4. Attach user to Flask g object
+5. Proceed to protected route
 
 **Code Logic**:
-```javascript
-const jwt = require('jsonwebtoken');
+```python
+from functools import wraps
+from flask import request, jsonify, g
+import jwt
+import os
 
-module.exports = function(req, res, next) {
-  const token = req.header('Authorization').replace('Bearer ', '');
+def token_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        token = None
 
-  if (!token) {
-    return res.status(401).json({ msg: 'No token, authorization denied' });
-  }
+        # Get token from Authorization header
+        auth_header = request.headers.get('Authorization')
+        if auth_header and auth_header.startswith('Bearer '):
+            token = auth_header.replace('Bearer ', '')
 
-  try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    req.user = decoded.user;
-    next();
-  } catch (err) {
-    res.status(401).json({ msg: 'Token is not valid' });
-  }
-};
-```
+        if not token:
+            return jsonify({'msg': 'No token, authorization denied'}), 401
+
+        try:
+            # Verify token
+            decoded = jwt.decode(token, os.getenv('JWT_SECRET', 'your_jwt_secret'), algorithms=['HS256'])
+            g.user_id = decoded.get('user_id')  # attach user ID to global context
+        except jwt.ExpiredSignatureError:
+            return jsonify({'msg': 'Token has expired'}), 401
+        except jwt.InvalidTokenError:
+            return jsonify({'msg': 'Token is not valid'}), 401
+
+        return f(*args, **kwargs)
+
+    return decorated
+
 
 ### 4. Protected Routes
 
@@ -185,11 +202,11 @@ module.exports = function(req, res, next) {
 
 ## Security Considerations
 
-1. **Password Security**: Passwords are hashed using bcrypt with salt rounds
+1. **Password Security**: Passwords are hashed using werkzeug.security
 2. **Token Expiration**: JWT tokens have configurable expiration time
 3. **HTTPS**: Always use HTTPS in production to encrypt token transmission
 4. **Secret Key**: Keep JWT secret key secure and rotate periodically
-5. **Input Validation**: All inputs are validated using Joi schemas
+5. **Input Validation**: All inputs are validated using Flask-WTF or marshmallow
 6. **Rate Limiting**: Implement rate limiting to prevent brute force attacks
 7. **CORS**: Configure CORS properly for cross-origin requests
 
@@ -221,14 +238,14 @@ const getProfile = async () => {
 
 Run tests using:
 ```bash
-npm test
+pipenv run pytest
 ```
 
 ## Deployment
 
-1. Set up production database (MongoDB Atlas recommended)
+1. Set up production database (postgreSQL, sqllite recommended)
 2. Configure environment variables for production
-3. Build and deploy to hosting service (Heroku, AWS, etc.)
+3. Build and deploy to hosting service (AWS)
 4. Ensure HTTPS is enabled
 
 ## Contributing
